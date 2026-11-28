@@ -86,6 +86,10 @@ python gui_app.py
 
 1. Click **"📁 Upload Photo"** to select a reference image of the person you want to identify, or type their name and click **"📸 Snap from Feed"**.
 2. Click **"▶ Start Stream"** to begin real-time optical recognition.
+
+To analyze a recording, click **Open Video**, select a file such as an MP4, then click **Start Stream**. The app applies the same detection and matching pipeline, keeps the recording's orientation, and stops when playback finishes. In the CLI, use `python main.py --camera "path/to/recording.mp4"`.
+
+Recorded videos play at their source rate when decoding and display can keep up. Recognition samples up to 10 frames per second in the background and shows its latest result. Enable **Analyze every video frame** (CLI: `--analyze-every-frame`) for per-frame detection boxes and analysis. In that mode, playback can slow down.
 3. Adjust the **Sensitivity Slider** (default 65%) to fine-tune matching strictness.
 4. View real-time match percentage, audit log, and saved snapshots.
 

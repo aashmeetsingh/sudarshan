@@ -12,7 +12,7 @@ import time
 import logging
 import threading
 from PIL import Image, ImageTk
-from tkinter import filedialog, messagebox
+from tkinter import BooleanVar, Checkbutton, filedialog, messagebox
 
 # Gracefully support CustomTkinter with standard Tkinter fallback
 try:
@@ -65,6 +65,8 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
         self._photo_image = None
         self._target_thumb_image = None
         self._camera_source = DEFAULT_CAMERA_SOURCE
+        self._video_completion_pending = False
+        self._analyze_every_frame = BooleanVar(self, value=False)
         self._threshold = DEFAULT_MATCH_THRESHOLD
         self._selected_target_idx = 0
         self._targets_cache: list[FaceTarget] = []
@@ -333,7 +335,7 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
         cam_row = self._create_frame(ctrl_card, fg_color="transparent")
         cam_row.pack(fill="x", padx=16, pady=(12, 6))
 
-        self._create_label(cam_row, text="Camera:", font=("Segoe UI", 11), text_color=COLOR_TEXT_SECONDARY).pack(side="left", padx=(0, 6))
+        self._create_label(cam_row, text="Source:", font=("Segoe UI", 11), text_color=COLOR_TEXT_SECONDARY).pack(side="left", padx=(0, 6))
 
         self._cam_entry = self._create_entry(cam_row, height=28)
         self._cam_entry.pack(side="left", fill="x", expand=True)
@@ -341,12 +343,22 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
         self._cam_entry.bind("<Return>", lambda _e: self._on_start_stream() if not (self._engine and self._engine.state.is_running) else None)
 
         self._browse_cam_btn = self._create_button(
-            cam_row, text="📂", height=28, width=32,
+            cam_row, text="Open Video", height=28, width=80,
             command=self._on_browse_video_source,
             fg_color="#1e273a", hover_color="#2b3852",
             font=("Segoe UI", 10),
         )
         self._browse_cam_btn.pack(side="left", padx=(6, 0))
+
+        if HAS_CUSTOMTKINTER:
+            self._analysis_checkbox = ctk.CTkCheckBox(
+                ctrl_card, text="Analyze every video frame", variable=self._analyze_every_frame,
+            )
+        else:
+            self._analysis_checkbox = Checkbutton(
+                ctrl_card, text="Analyze every video frame", variable=self._analyze_every_frame,
+            )
+        self._analysis_checkbox.pack(anchor="w", padx=16, pady=(0, 8))
 
         # Threshold slider
         thresh_row = self._create_frame(ctrl_card, fg_color="transparent")
@@ -449,6 +461,7 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
         except ValueError:
             source = source_str
         self._camera_source = source
+        analyze_every_frame = self._analyze_every_frame.get()
 
         self._config(self._status_badge, text="● STARTING…", text_color=COLOR_WARNING)
         self._config(self._start_btn, state="disabled")
@@ -458,8 +471,9 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
             try:
                 engine = self._get_engine()
                 engine.match_threshold = self._threshold
+                engine.analyze_every_frame = analyze_every_frame
                 engine.start(camera_source=source)
-                self.after(0, lambda: self._set_stream_running(True))
+                self.after(0, self._on_source_started)
             except Exception as exc:
                 err_msg = str(exc)
                 logger.error("Failed to start engine: %s", err_msg)
@@ -467,7 +481,13 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
 
         threading.Thread(target=_boot, daemon=True).start()
 
+    def _on_source_started(self):
+        self._video_completion_pending = True
+        if self._engine.state.is_running:
+            self._set_stream_running(True)
+
     def _on_stop_stream(self):
+        self._video_completion_pending = False
         if self._engine:
             self._engine.stop()
         self._set_stream_running(False)
@@ -623,6 +643,19 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
             if frame is not None:
                 self._display_frame(frame)
             self._sync_state(self._engine.state)
+        elif self._engine and self._video_completion_pending:
+            status = self._engine.state.status_message
+            if status == "Video processing failed":
+                self._video_completion_pending = False
+                self._set_stream_running(False, error=status)
+            elif status == "Video complete":
+                self._video_completion_pending = False
+                self._set_stream_running(False)
+                frame = self._engine.grab_frame()
+                if frame is not None:
+                    self._display_frame(frame)
+                self._sync_state(self._engine.state)
+                self._config(self._status_badge, text="VIDEO COMPLETE", text_color=COLOR_SUCCESS)
 
         try:
             self.after(33, self._update_frame)
@@ -768,6 +801,7 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
             self._config(self._stop_btn, state="normal")
             self._config(self._cam_entry, state="disabled")
             self._config(self._browse_cam_btn, state="disabled")
+            self._config(self._analysis_checkbox, state="disabled")
             self._config(self._snap_frame_btn, state="normal")
         else:
             msg = f"● ERROR: {error[:25]}" if error else "● OFFLINE"
@@ -787,6 +821,7 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
             self._config(self._stop_btn, state="disabled")
             self._config(self._cam_entry, state="normal")
             self._config(self._browse_cam_btn, state="normal")
+            self._config(self._analysis_checkbox, state="normal")
             self._config(self._snap_frame_btn, state="disabled")
             self._config(self._video_label, image="", text="Camera Offline\nClick 'Start Stream' to activate")
 

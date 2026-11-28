@@ -14,6 +14,7 @@ import logging
 import threading
 import numpy as np
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import List, Tuple, Optional, Dict, Any, Union
 
@@ -959,10 +960,12 @@ class FaceEngine:
         camera_source: Union[int, str] = DEFAULT_CAMERA_SOURCE,
         match_threshold: float = DEFAULT_MATCH_THRESHOLD,
         enable_tts: bool = TTS_ENABLED,
+        analyze_every_frame: bool = False,
     ):
         self._camera_source = camera_source
         self.match_threshold = match_threshold
         self._enable_tts = enable_tts
+        self.analyze_every_frame = analyze_every_frame
 
         # State & Callbacks
         self.state = EngineState(match_threshold=match_threshold)
@@ -978,6 +981,7 @@ class FaceEngine:
 
         # Threading & Capture
         self._cap: Optional[cv2.VideoCapture] = None
+        self._video_file = False
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -996,15 +1000,26 @@ class FaceEngine:
 
         if camera_source is not None:
             self._camera_source = camera_source
+        self._video_file = isinstance(self._camera_source, str) and os.path.isfile(self._camera_source)
 
         self._cap = cv2.VideoCapture(self._camera_source)
         self._cap.set(cv2.CAP_PROP_BUFFERSIZE, CAMERA_BUFFER_SIZE)
         if not self._cap.isOpened():
+            self._cap.release()
             raise ConnectionError(f"Cannot open camera source: {self._camera_source}")
 
         if self._enable_tts:
             self._tts = TTSWorker()
 
+        self._stabilizer = MatchStabilizer()
+        self._last_snapshot_time = 0.0
+        with self._lock:
+            self._latest_frame = None
+            self._clean_frame = None
+        self.state.fps = 0.0
+        self.state.best_match = None
+        self.state.current_faces_count = 0
+        self.state.recent_matches = []
         self._running = True
         self.state.is_running = True
         self.state.status_message = "Camera active — scanning"
@@ -1128,100 +1143,158 @@ class FaceEngine:
 
     # ── Internal Processing Loop ──────────────────────────────────
     def _loop(self) -> None:
-        frame_counter = 0
-        fps_start = time.time()
+        try:
+            if self._video_file and not self.analyze_every_frame:
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sudarshana-analysis") as worker:
+                    self._capture_frames(worker)
+            else:
+                self._capture_frames()
+        except Exception:
+            logger.exception("Video processing failed")
+            self._finish_capture("Video processing failed")
 
+    def _finish_capture(self, message: str) -> None:
+        self._cap.release()
+        if self._tts:
+            self._tts.shutdown()
+            self._tts = None
+        self.state.status_message = message
+        self.state.is_running = False
+        self._running = False
+        self._notify()
+
+    def _capture_frames(self, worker: Optional[ThreadPoolExecutor] = None) -> None:
+        frame_counter = 0
+        fps_start = time.monotonic()
+        frame_interval = 0.0
+        if self._video_file:
+            source_fps = self._cap.get(cv2.CAP_PROP_FPS)
+            frame_interval = 1 / (source_fps if 1 <= source_fps <= 240 else 30)
+
+        deadline = time.monotonic()
+        next_sample = deadline
+        analysis = None
         while self._running:
+            frame_start = time.monotonic()
             ret, raw_frame = self._cap.read()
             if not ret or raw_frame is None:
+                if self._video_file:
+                    if analysis is not None:
+                        analysis.result()
+                    if self._running:
+                        self._finish_capture("Video complete")
+                    return
                 time.sleep(0.01)
                 continue
 
-            # Mirror webcam feed horizontally for natural viewing
-            frame = cv2.flip(raw_frame, 1)
-
-            # 1. Detect faces
-            bboxes = self._detector.detect(frame)
-            detections: List[DetectedFace] = []
-            matches: List[MatchResult] = []
-
-            for bbox in bboxes:
-                aligned_crop, landmarks = self._aligner.align(frame, bbox)
-                embedding = self._extractor.extract(aligned_crop)
-
-                x, y, w, h = bbox
-                face_crop = frame[y:y+h, x:x+w]
-
-                det = DetectedFace(
-                    bbox=bbox,
-                    face_crop=face_crop,
-                    aligned_crop=aligned_crop,
-                    embedding=embedding,
-                    landmarks=landmarks,
-                )
-                detections.append(det)
-
-                # Match against target database
-                match = self._database.match(embedding, self.match_threshold)
-                match.face_bbox = bbox
-                matches.append(match)
-
-            # 2. Pick best match for stabilization & alerts
-            best_match: Optional[MatchResult] = None
-            if matches:
-                best_match = max(matches, key=lambda m: m.similarity)
-                is_confirmed, should_alert = self._stabilizer.feed(best_match)
-                best_match.is_confirmed = is_confirmed
-
-                if is_confirmed and best_match.is_match:
-                    # Save audit event
-                    snap_path = None
-                    if self._last_snapshot_time == 0 or (time.time() - self._last_snapshot_time >= SNAPSHOT_COOLDOWN):
-                        snap_path = self.save_snapshot(frame, best_match.target_name, best_match.similarity)
-
-                    event = MatchEvent(
-                        target_name=best_match.target_name,
-                        similarity=best_match.similarity,
-                        timestamp=time.time(),
-                        snapshot_path=snap_path,
-                    )
-                    self.state.history.append(event)
-                    # Limit history list
-                    if len(self.state.history) > 100:
-                        self.state.history.pop(0)
-
-                    # Trigger TTS announcement
-                    if should_alert and self._tts:
-                        self._tts.speak(f"Target identified: {best_match.target_name}")
-
-            # 3. Calculate FPS
+            frame = raw_frame if self._video_file else cv2.flip(raw_frame, 1)
             frame_counter += 1
-            now = time.time()
-            elapsed = now - fps_start
-            if elapsed >= 1.0:
-                self.state.fps = frame_counter / elapsed
+            now = time.monotonic()
+            if now - fps_start >= 1.0:
+                self.state.fps = frame_counter / (now - fps_start)
                 frame_counter = 0
                 fps_start = now
 
-            # 4. Render HUD onto the frame
-            hud_frame = draw_hud(
-                frame,
-                detections,
-                matches,
-                self._database.targets,
-                self.state.fps,
-                self.match_threshold,
-            )
+            if worker is None:
+                self._analyze_frame(frame, draw_overlay=True)
+            else:
+                if frame_start >= next_sample and (analysis is None or analysis.done()):
+                    if analysis is not None:
+                        analysis.result()
+                    analysis = worker.submit(self._analyze_frame, frame)
+                    next_sample = frame_start + 0.1
+                preview = frame.copy()
+                best = self.state.best_match
+                if best and best.is_match:
+                    status = "Confirmed" if best.is_confirmed else "Possible match"
+                    summary = f"{status}: {best.target_name} ({best.similarity:.0%})"
+                else:
+                    summary = f"Last analysis: {self.state.current_faces_count} face(s)"
+                cv2.putText(preview, summary, (12, 26), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55, (0, 255, 255), 2, cv2.LINE_AA)
+                with self._lock:
+                    self._latest_frame = preview
+                    self._clean_frame = frame
+                self._notify()
 
-            # 5. Update observable state
+            if worker is not None:
+                deadline = max(deadline + frame_interval, now)
+            else:
+                deadline = frame_start + frame_interval
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+
+    def _analyze_frame(self, frame: np.ndarray, *, draw_overlay: bool = False) -> None:
+        # 1. Detect faces
+        bboxes = self._detector.detect(frame)
+        detections: List[DetectedFace] = []
+        matches: List[MatchResult] = []
+
+        for bbox in bboxes:
+            aligned_crop, landmarks = self._aligner.align(frame, bbox)
+            embedding = self._extractor.extract(aligned_crop)
+
+            x, y, w, h = bbox
+            face_crop = frame[y:y+h, x:x+w]
+
+            det = DetectedFace(
+                bbox=bbox,
+                face_crop=face_crop,
+                aligned_crop=aligned_crop,
+                embedding=embedding,
+                landmarks=landmarks,
+            )
+            detections.append(det)
+
+            # Match against target database
+            match = self._database.match(embedding, self.match_threshold)
+            match.face_bbox = bbox
+            matches.append(match)
+
+        # 2. Pick best match for stabilization & alerts
+        best_match: Optional[MatchResult] = None
+        if matches:
+            best_match = max(matches, key=lambda m: m.similarity)
+            is_confirmed, should_alert = self._stabilizer.feed(best_match)
+            best_match.is_confirmed = is_confirmed
+
+            if is_confirmed and best_match.is_match:
+                # Save audit event
+                snap_path = None
+                if self._last_snapshot_time == 0 or (time.time() - self._last_snapshot_time >= SNAPSHOT_COOLDOWN):
+                    snap_path = self.save_snapshot(frame, best_match.target_name, best_match.similarity)
+
+                event = MatchEvent(
+                    target_name=best_match.target_name,
+                    similarity=best_match.similarity,
+                    timestamp=time.time(),
+                    snapshot_path=snap_path,
+                )
+                self.state.history.append(event)
+                # Limit history list
+                if len(self.state.history) > 100:
+                    self.state.history.pop(0)
+
+                # Trigger TTS announcement
+                if should_alert and self._tts:
+                    self._tts.speak(f"Target identified: {best_match.target_name}")
+
+
+        if draw_overlay:
+            hud_frame = draw_hud(
+                frame, detections, matches, self._database.targets,
+                self.state.fps, self.match_threshold,
+            )
             with self._lock:
                 self._latest_frame = hud_frame
                 self._clean_frame = frame.copy()
 
-            self.state.current_faces_count = len(detections)
-            self.state.active_targets_count = len(self._database.targets)
-            self.state.best_match = best_match
-            self.state.recent_matches = matches
+        self.state.current_faces_count = len(detections)
+        self.state.active_targets_count = len(self._database.targets)
+        self.state.best_match = best_match
+        self.state.recent_matches = matches
+        if draw_overlay:
             self._notify()
 
     def _notify(self) -> None:

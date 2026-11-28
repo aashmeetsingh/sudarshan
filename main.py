@@ -70,6 +70,10 @@ def main():
         help="Matching similarity threshold (0.0 to 1.0)",
     )
     parser.add_argument(
+        "--analyze-every-frame", action="store_true",
+        help="Analyze every frame of a video file, allowing playback to slow down",
+    )
+    parser.add_argument(
         "--no-tts", action="store_true",
         help="Disable audio voice alerts (Text-To-Speech)",
     )
@@ -95,6 +99,7 @@ def main():
         camera_source=camera_source,
         match_threshold=args.threshold,
         enable_tts=not args.no_tts,
+        analyze_every_frame=args.analyze_every_frame,
     )
 
     # Handle one-off CLI flags
