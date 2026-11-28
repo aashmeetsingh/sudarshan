@@ -988,6 +988,7 @@ class FaceEngine:
         self._latest_frame: Optional[np.ndarray] = None
         self._clean_frame: Optional[np.ndarray] = None
         self._last_snapshot_time = 0.0
+        self.save_match_snapshots = True
 
     @property
     def database(self) -> FaceDatabase:
@@ -1201,21 +1202,8 @@ class FaceEngine:
                 if frame_start >= next_sample and (analysis is None or analysis.done()):
                     if analysis is not None:
                         analysis.result()
-                    analysis = worker.submit(self._analyze_frame, frame)
+                    analysis = worker.submit(self._analyze_frame, frame, draw_overlay=True)
                     next_sample = frame_start + 0.1
-                preview = frame.copy()
-                best = self.state.best_match
-                if best and best.is_match:
-                    status = "Confirmed" if best.is_confirmed else "Possible match"
-                    summary = f"{status}: {best.target_name} ({best.similarity:.0%})"
-                else:
-                    summary = f"Last analysis: {self.state.current_faces_count} face(s)"
-                cv2.putText(preview, summary, (12, 26), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.55, (0, 255, 255), 2, cv2.LINE_AA)
-                with self._lock:
-                    self._latest_frame = preview
-                    self._clean_frame = frame
-                self._notify()
 
             if worker is not None:
                 deadline = max(deadline + frame_interval, now)
@@ -1262,7 +1250,7 @@ class FaceEngine:
             if is_confirmed and best_match.is_match:
                 # Save audit event
                 snap_path = None
-                if self._last_snapshot_time == 0 or (time.time() - self._last_snapshot_time >= SNAPSHOT_COOLDOWN):
+                if self.save_match_snapshots and (self._last_snapshot_time == 0 or (time.time() - self._last_snapshot_time >= SNAPSHOT_COOLDOWN)):
                     snap_path = self.save_snapshot(frame, best_match.target_name, best_match.similarity)
 
                 event = MatchEvent(
