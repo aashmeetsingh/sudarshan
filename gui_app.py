@@ -66,6 +66,15 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
         self._target_thumb_image = None
         self._camera_source = DEFAULT_CAMERA_SOURCE
         self._video_completion_pending = False
+<<<<<<< Updated upstream
+=======
+        self._encrypted_video_temp = None
+        self._multi_engines = {}
+        self._multi_window = None
+        self._multi_labels = {}
+        self._multi_images = {}
+        self._server_url = "http://127.0.0.1:8765"
+>>>>>>> Stashed changes
         self._analyze_every_frame = BooleanVar(self, value=False)
         self._threshold = DEFAULT_MATCH_THRESHOLD
         self._selected_target_idx = 0
@@ -501,8 +510,171 @@ class SudarshanaApp(ctk.CTk if HAS_CUSTOMTKINTER else ctk.Tk):
             ],
         )
         if path:
+<<<<<<< Updated upstream
             self._clear_entry(self._cam_entry)
             self._cam_entry.insert(0, path)
+=======
+            try:
+                from tkinter import simpledialog
+                server = simpledialog.askstring("Upload video", "Server URL (use the Cloudflare https:// URL on another laptop):", initialvalue=self._server_url, parent=self)
+                if not server: return
+                server = server.strip().rstrip("/")
+                if "://" not in server: server = "http://" + server
+                self._server_url = server
+                with urlopen(server + "/vault-key", timeout=10) as response:
+                    import base64
+                    server_key = base64.b64decode(json.loads(response.read().decode("utf-8"))["key"])
+                import tempfile
+                temp_encrypted = os.path.join(tempfile.gettempdir(), f"upload_{int(time.time()*1000)}.sdrenc")
+                encrypted = encrypt_video(path, key=server_key, output_path=temp_encrypted)
+                with open(encrypted, "rb") as source_file:
+                    request = Request(server + "/upload-video", data=source_file.read(), headers={"Content-Type": "application/octet-stream"}, method="POST")
+                with urlopen(request, timeout=60) as response:
+                    uploaded = json.loads(response.read().decode("utf-8"))
+                try: os.remove(encrypted)
+                except OSError: pass
+                self._clear_entry(self._cam_entry)
+                self._cam_entry.insert(0, uploaded["path"])
+                messagebox.showinfo("Video uploaded securely", "The AES-128 encrypted video was sent to the local recognition server. Click Start Stream to recognize it.")
+            except Exception as exc:
+                messagebox.showerror("Video upload failed", str(exc))
+
+    def _on_server_cameras(self):
+        """Fetch active laptop cameras from the LAN relay and select one as source."""
+        # The Python GUI runs on the server host, so its local relay address is
+        # the reliable default (the browser's tunnel URL is for camera clients).
+        from tkinter import simpledialog
+        server = simpledialog.askstring("Camera server", "Server URL:", initialvalue=self._server_url, parent=self)
+        if not server: return
+        server = server.strip().rstrip("/"); self._server_url = server
+        if "://" not in server: server = "http://" + server
+        try:
+            with urlopen(server + "/cameras", timeout=4) as response:
+                cameras = json.loads(response.read().decode("utf-8"))
+            if not cameras:
+                messagebox.showinfo("Camera server", f"The server at {server} is reachable, but no cameras are registered. Open {server} in a browser, start a camera, then click Server Cams again.")
+                return
+            choices = [f"{item.get('name','Camera')}  [{item['id']}]" for item in cameras]
+            from tkinter import Toplevel, Listbox, Button, END, SINGLE
+            dialog = Toplevel(self); dialog.title("Choose server camera"); dialog.transient(self); dialog.grab_set()
+            listing = Listbox(dialog, selectmode=SINGLE, width=56, height=min(12, len(choices)))
+            listing.pack(fill="both", expand=True, padx=12, pady=12)
+            for label in choices: listing.insert(END, label)
+            listing.selection_set(0)
+            result = {"index": None}
+            def select_camera():
+                selected = listing.curselection()
+                if selected: result["index"] = selected[0]
+                dialog.destroy()
+            Button(dialog, text="Use selected camera", command=select_camera).pack(pady=(0, 12))
+            dialog.wait_window()
+            if result["index"] is None: return
+            match = cameras[result["index"]]
+            self._clear_entry(self._cam_entry)
+            self._cam_entry.insert(0, f"{server}/stream/{match['id']}")
+            self._config(self._status_badge, text=f"● CAMERA SELECTED: {match.get('name','Camera')[:18]}", text_color=COLOR_ACCENT)
+        except Exception as exc:
+            messagebox.showerror("Camera server unavailable", f"Could not load cameras from {server}.\n\nStart lan_server.py (or run run_gui.bat) and start a camera from the server page first.\n\nDetails: {exc}")
+
+    def _start_all_server_cameras(self):
+        """Run one recognition engine per connected server camera."""
+        from tkinter import simpledialog
+        server = simpledialog.askstring("Camera server", "Server URL:", initialvalue=self._server_url, parent=self)
+        if not server: return
+        server = server.strip().rstrip("/"); self._server_url = server
+        if "://" not in server: server = "http://" + server
+        try:
+            with urlopen(server + "/cameras", timeout=4) as response:
+                cameras = json.loads(response.read().decode("utf-8"))
+            if not cameras:
+                messagebox.showinfo("Camera server", "No cameras are connected. Start the camera on the server page first.")
+                return
+            from tkinter import Toplevel
+            if self._multi_window is None or not self._multi_window.winfo_exists():
+                self._multi_window = Toplevel(self)
+                self._multi_window.title("Sudarshana — Multi-camera Recognition")
+                self._multi_window.geometry("1100x760")
+                self._multi_window.protocol("WM_DELETE_WINDOW", self._stop_all_server_cameras)
+                self._multi_grid = self._create_frame(self._multi_window, fg_color="transparent")
+                self._multi_grid.pack(fill="both", expand=True)
+            for camera in cameras:
+                self._add_multi_camera(camera, server)
+            self._refresh_multi_camera_views()
+        except Exception as exc:
+            messagebox.showerror("Multi-camera recognition", f"Could not start camera feeds from {server}:\n{exc}")
+
+    def _add_multi_camera(self, camera, server=None):
+        from tkinter import N, S, E, W
+        server = server or self._server_url
+        cid = camera["id"]
+        if cid in self._multi_engines: return
+        card = self._create_frame(self._multi_grid, fg_color=COLOR_BG_CARD, corner_radius=8)
+        row, col = divmod(len(self._multi_engines), 2)
+        card.grid(row=row, column=col, sticky="nsew", padx=8, pady=8)
+        self._multi_grid.grid_columnconfigure(0, weight=1); self._multi_grid.grid_columnconfigure(1, weight=1)
+        self._multi_grid.grid_rowconfigure(row, weight=1)
+        title = self._create_label(card, text=f"{camera.get('name','Camera')} — connecting", font=("Segoe UI", 12, "bold"), text_color=COLOR_TEXT_PRIMARY)
+        title.pack(anchor="w", padx=10, pady=(8, 2))
+        view = self._create_label(card, text="Connecting camera stream…", fg_color="#070a10", text_color=COLOR_TEXT_SECONDARY)
+        view.pack(fill="both", expand=True, padx=8, pady=8)
+        engine = FaceEngine(camera_source=f"{server}/stream/{cid}", match_threshold=self._threshold)
+        engine.analyze_every_frame = False
+        engine.save_match_snapshots = False
+        self._multi_engines[cid] = (camera, engine)
+        self._multi_labels[cid] = (view, title)
+        threading.Thread(target=self._start_remote_engine, args=(cid, engine), daemon=True).start()
+
+    def _start_remote_engine(self, cid, engine):
+        try:
+            engine.start()
+        except Exception as exc:
+            self.after(0, lambda: self._set_multi_camera_error(cid, exc))
+
+    def _set_multi_camera_error(self, cid, exc):
+        if cid in self._multi_labels:
+            view, title = self._multi_labels[cid]
+            self._config(title, text=f"{title.cget('text').split(' — ')[0]} — ERROR: {exc}")
+            self._config(view, text="Could not read server stream")
+
+    def _refresh_multi_camera_views(self):
+        if not self._multi_window or not self._multi_window.winfo_exists(): return
+        for cid, (camera, engine) in list(self._multi_engines.items()):
+            view, title = self._multi_labels[cid]
+            frame = engine.grab_frame()
+            result = engine.state.best_match
+            summary = f"{camera.get('name','Camera')}  |  {engine.state.current_faces_count} face(s)"
+            if result and result.is_match: summary += f"  |  {result.target_name} {result.similarity:.0%}"
+            elif engine.state.status_message: summary += f"  |  {engine.state.status_message}"
+            self._config(title, text=summary)
+            if frame is not None:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                image = Image.fromarray(rgb)
+                image.thumbnail((900, 420))
+                photo = ImageTk.PhotoImage(image)
+                self._multi_images[cid] = photo
+                self._config(view, image=photo, text="")
+        # Discover cameras added after the multi-feed window was opened.
+        if time.monotonic() - getattr(self, "_multi_last_discovery", 0) >= 2 and not getattr(self, "_multi_discovery_busy", False):
+            self._multi_discovery_busy = True
+            self._multi_last_discovery = time.monotonic()
+            def discover():
+                try:
+                    with urlopen(self._server_url + "/cameras", timeout=2) as response:
+                        current = json.loads(response.read().decode("utf-8"))
+                    self.after(0, lambda: [self._add_multi_camera(cam) for cam in current if cam["id"] not in self._multi_engines])
+                except Exception:
+                    pass
+                finally:
+                    self._multi_discovery_busy = False
+            threading.Thread(target=discover, daemon=True).start()
+        self.after(100, self._refresh_multi_camera_views)
+
+    def _stop_all_server_cameras(self):
+        for _, engine in self._multi_engines.values(): engine.stop()
+        self._multi_engines.clear(); self._multi_labels.clear(); self._multi_images.clear()
+        if self._multi_window and self._multi_window.winfo_exists(): self._multi_window.destroy()
+        self._multi_window = None
+>>>>>>> Stashed changes
 
     def _on_manual_snapshot(self):
         if not self._engine or not self._engine.state.is_running:
